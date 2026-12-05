@@ -1447,7 +1447,43 @@ function formatMinutes(m: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
 }
 
+// With business hours on, policy minutes count working time only, so a
+// policy's real delay is in business days: 1440 min with 09:00–17:00 is
+// "1d" of clock time but 3 business days. Null when business hours are off.
+// The business-day figure shows from one business day up (below that,
+// hours already say it).
+function useBusinessDayMinutes(): number | null {
+  const { data } = useSettingsQuery()
+  const sm = Object.fromEntries((data?.settings ?? []).map(s => [s.key, s.value ?? '']))
+  if ((sm.business_hours_enabled || 'false') !== 'true') return null
+  const toMins = (t: string) => { const [h, m] = t.split(':').map(Number); return h * 60 + (m || 0) }
+  const day = toMins(sm.business_hours_end || '17:00') - toMins(sm.business_hours_start || '09:00')
+  return day > 0 ? day : null
+}
+
+function formatBusinessDays(m: number, dayMins: number): string {
+  const d = Math.round((m / dayMins) * 10) / 10
+  return `${d} business day${d === 1 ? '' : 's'}`
+}
+
+function Duration({ minutes, dayMins }: { minutes: number; dayMins: number | null }) {
+  return (
+    <span className="sn">
+      {formatMinutes(minutes)}
+      {dayMins && minutes >= dayMins && <span className="text-ink-3"> ({formatBusinessDays(minutes, dayMins)})</span>}
+    </span>
+  )
+}
+
+// Live reading of a minutes input: "= 1d (3 business days)"
+function MinutesHint({ value, dayMins }: { value: string; dayMins: number | null }) {
+  const m = Number(value)
+  if (!value || !(m > 0)) return null
+  return <div className="text-[11.5px] text-ink-3 mt-1">= {formatMinutes(m)}{dayMins && m >= dayMins ? ` (${formatBusinessDays(m, dayMins)})` : ''}</div>
+}
+
 function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => void }) {
+  const dayMins = useBusinessDayMinutes()
   const qc = useQueryClient()
   const [editing, setEditing] = useState(false)
   const [confirm, setConfirm] = useState(false)
@@ -1498,8 +1534,8 @@ function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => v
     <tr style={{ background: 'var(--row-active)' }}>
       <td>{badge}</td>
       <td><input className="input" value={name} onChange={e => setName(e.target.value)} style={{ minWidth: 140, padding: '6px 11px' }} /></td>
-      <td><div className="flex items-center gap-1.5"><input type="number" min="1" className="input" value={resp} onChange={e => setResp(e.target.value)} style={{ width: 80, padding: '6px 11px' }} /><span className="text-[12px] text-ink-3">min</span></div></td>
-      <td><div className="flex items-center gap-1.5"><input type="number" min="1" className="input" value={res} onChange={e => setRes(e.target.value)} style={{ width: 80, padding: '6px 11px' }} /><span className="text-[12px] text-ink-3">min</span></div></td>
+      <td><div className="flex items-center gap-1.5"><input type="number" min="1" className="input" value={resp} onChange={e => setResp(e.target.value)} style={{ width: 80, padding: '6px 11px' }} /><span className="text-[12px] text-ink-3">min</span></div><MinutesHint value={resp} dayMins={dayMins} /></td>
+      <td><div className="flex items-center gap-1.5"><input type="number" min="1" className="input" value={res} onChange={e => setRes(e.target.value)} style={{ width: 80, padding: '6px 11px' }} /><span className="text-[12px] text-ink-3">min</span></div><MinutesHint value={res} dayMins={dayMins} /></td>
       <td>
         <div className="flex gap-1.5">
           <button onClick={() => patch.mutate()} disabled={patch.isPending} className="btn sm">{patch.isPending ? '…' : 'Save'}</button>
@@ -1531,8 +1567,8 @@ function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => v
         {policy.name}
         {notice && <div className="text-[11.5px] text-ink-3 mt-0.5">{notice}</div>}
       </td>
-      <td><span className="sn">{formatMinutes(policy.first_response_minutes)}</span></td>
-      <td><span className="sn">{formatMinutes(policy.resolution_minutes)}</span></td>
+      <td><Duration minutes={policy.first_response_minutes} dayMins={dayMins} /></td>
+      <td><Duration minutes={policy.resolution_minutes} dayMins={dayMins} /></td>
       <td>
         <div className="flex gap-1.5">
           <button onClick={() => setEditing(true)} className="btn ghost sm" style={{ padding: '3px 10px', fontSize: 11.5 }}>Edit</button>
@@ -1551,6 +1587,7 @@ function SLATab() {
   const [newResp, setNewResp] = useState('')
   const [newRes, setNewRes] = useState('')
   const [addError, setAddError] = useState<string | null>(null)
+  const dayMins = useBusinessDayMinutes()
 
   const { data: policies = [], isLoading } = useQuery<SLAPolicyRead[]>({
     queryKey: ['sla-policies'],
@@ -1578,7 +1615,10 @@ function SLATab() {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex justify-between items-center">
-        <p className="text-[13px] text-ink-2 m-0">One policy per priority. Times in minutes.</p>
+        <p className="text-[13px] text-ink-2 m-0">
+          One policy per priority. Times in minutes.
+          {dayMins && <> Business hours are on, so times count working time only: a business day is {formatMinutes(dayMins)}.</>}
+        </p>
         {available.length > 0 && (
           showAdd ? (
             <button className="btn ghost sm" onClick={() => setShowAdd(false)}>Cancel</button>
@@ -1610,10 +1650,12 @@ function SLATab() {
                 <div className="fieldrow" style={{ marginBottom: 0 }}>
                   <label>First response (min)</label>
                   <input type="number" min="1" className="input" value={newResp} onChange={e => setNewResp(e.target.value)} placeholder="60" />
+                  <MinutesHint value={newResp} dayMins={dayMins} />
                 </div>
                 <div className="fieldrow" style={{ marginBottom: 0 }}>
                   <label>Resolution (min)</label>
                   <input type="number" min="1" className="input" value={newRes} onChange={e => setNewRes(e.target.value)} placeholder="480" />
+                  <MinutesHint value={newRes} dayMins={dayMins} />
                 </div>
               </div>
               {addError && <p className="text-[12px] text-danger-ink mt-2 mb-0">{addError}</p>}
