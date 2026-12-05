@@ -299,6 +299,59 @@ async def transition_status(
     return removed_duplicate
 
 
+async def deadline_from_history(
+    ticket: Ticket, budget_minutes: float, session: AsyncSession, *, frozen_at: datetime | None = None,
+) -> datetime:
+    """
+    Where a deadline of `budget_minutes` of SLA-clock time from creation falls,
+    replaying the ticket's status history: the clock runs only in statuses
+    that don't stop it. If the budget isn't used up and the clock is stopped
+    now, the deadline is frozen as if it resumed at the stop instant — the
+    same shape transition_status walks forward on resume.
+
+    frozen_at: status changes from then on are ignored — for a first-response
+    deadline, the first response, after which transition_status no longer
+    moves it.
+
+    Used where the "consumed so far" shortcut can't apply — a first-response
+    deadline after the first response, when only its position relative to
+    that response matters — and by the repair job.
+    """
+    cfgs = await _status_configs(session)
+    rows = (await session.execute(
+        select(TicketHistory.created_at, TicketHistory.old_value, TicketHistory.new_value)
+        .where(TicketHistory.ticket_id == ticket.id, TicketHistory.field_changed == "status")
+        .order_by(TicketHistory.created_at, TicketHistory.id)
+    )).all()
+    # (start, status) spans; the creation row (old_value null) sets the first status
+    if rows and rows[0].old_value is None:
+        initial = rows[0].new_value
+        rows = rows[1:]
+    else:
+        initial = rows[0].old_value if rows else ticket.status
+    if frozen_at is not None:
+        rows = [r for r in rows if r.created_at < frozen_at]
+    spans = [(ticket.created_at, initial)] + [(max(r.created_at, ticket.created_at), r.new_value) for r in rows]
+
+    remaining = budget_minutes * 60
+    stopped_since: datetime | None = None
+    for i, (start, status) in enumerate(spans):
+        end = spans[i + 1][0] if i + 1 < len(spans) else None
+        if _stops_clock(status, cfgs):
+            stopped_since = stopped_since or start
+            if end is None:
+                return await compute_sla_deadline(stopped_since, remaining / 60, session)
+            continue
+        stopped_since = None
+        if end is None:
+            return await compute_sla_deadline(start, remaining / 60, session)
+        available = await _elapsed_sla_seconds(start, end, session)
+        if available >= remaining:
+            return await compute_sla_deadline(start, remaining / 60, session)
+        remaining -= available
+    raise AssertionError("unreachable: the last span always returns")
+
+
 async def recompute_sla_for_policy(ticket: Ticket, policy, session: AsyncSession) -> None:
     """
     Re-target a ticket's deadlines after its priority (hence SLA policy)
@@ -306,13 +359,20 @@ async def recompute_sla_for_policy(ticket: Ticket, policy, session: AsyncSession
     time already consumed (creation → now, minus stopped time) is taken off
     the new budget and the rest is walked forward from the current clock
     position. Business-hours aware. The breach flag follows the new target —
-    a downgrade can lift it, an upgrade can set it. Mutates; caller commits.
+    a downgrade can lift it, an upgrade can set it.
+
+    The first-response deadline follows too, even once the first response
+    is in: whether it was met is judged against the new policy, so it's
+    rebuilt from the status history (see deadline_from_history). With no
+    policy for the new priority, both deadlines go. Mutates; caller commits.
     """
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if policy is None:
         ticket.sla_policy_id = None
         ticket.sla_deadline = None
         ticket.sla_breached = False
+        ticket.first_response_deadline = None
+        ticket.first_response_warned_at = None
         return
     ticket.sla_policy_id = policy.id
     # Where the clock stands: now if running, the stop instant if stopped.
@@ -331,6 +391,88 @@ async def recompute_sla_for_policy(ticket: Ticket, policy, session: AsyncSession
     if ticket.first_responded_at is None:
         ticket.first_response_deadline = await _target(policy.first_response_minutes)
         ticket.first_response_warned_at = None
+    else:
+        ticket.first_response_deadline = await deadline_from_history(
+            ticket, policy.first_response_minutes, session, frozen_at=ticket.first_responded_at,
+        )
+
+
+# ── Repair: first-response deadlines left on the old policy ──────────────────
+#
+# Before recompute_sla_for_policy rebuilt the first-response deadline after the
+# first response, changing a ticket's priority later left it on the old
+# policy's deadline (so Reports kept counting "first response met/missed" by
+# the old priority), and moving to a priority with no policy kept it entirely.
+
+REPAIR_FR_MARKER = "repair_first_response_deadlines_v1"
+
+
+async def repair_first_response_deadlines(session: AsyncSession, *, dry_run: bool = False) -> list[dict]:
+    """
+    Fix tickets affected by the bug above. Idempotent; only touches tickets
+    whose priority changed after their first response (or that have no SLA
+    policy but kept a first-response deadline). Returns what changed (or
+    would change, with dry_run). Caller commits.
+    """
+    from app.models import SLAPolicy
+
+    changed: list[dict] = []
+
+    # 1. No policy, yet a first-response deadline survived
+    orphans = (await session.execute(
+        select(Ticket).where(
+            Ticket.sla_policy_id.is_(None),
+            Ticket.sla_deadline.is_(None),
+            Ticket.first_response_deadline.isnot(None),
+        )
+    )).scalars().all()
+    for t in orphans:
+        changed.append({"ticket": t.display_id, "old": t.first_response_deadline, "new": None})
+        if not dry_run:
+            t.first_response_deadline = None
+            t.first_response_warned_at = None
+
+    # 2. Priority changed after the first response
+    changed_after = (
+        select(TicketHistory.id).where(
+            TicketHistory.ticket_id == Ticket.id,
+            TicketHistory.field_changed == "priority",
+            TicketHistory.created_at > Ticket.first_responded_at,
+        ).correlate(Ticket).exists()
+    )
+    rows = (await session.execute(
+        select(Ticket, SLAPolicy)
+        .join(SLAPolicy, SLAPolicy.id == Ticket.sla_policy_id)
+        .where(Ticket.first_responded_at.isnot(None), changed_after)
+        .order_by(Ticket.id)
+    )).all()
+    for t, policy in rows:
+        new = await deadline_from_history(t, policy.first_response_minutes, session, frozen_at=t.first_responded_at)
+        old = t.first_response_deadline
+        if old is not None and abs((new - old).total_seconds()) < 1:
+            continue
+        changed.append({"ticket": t.display_id, "old": old, "new": new})
+        if not dry_run:
+            t.first_response_deadline = new
+    return changed
+
+
+async def run_startup_repairs() -> None:
+    """Run each data repair once per instance (marked in app_settings), so
+    deployed instances heal on their next start without anyone acting."""
+    from app.services.settings_service import get_setting, set_setting
+
+    async for session in get_session():
+        try:
+            if await get_setting(REPAIR_FR_MARKER, session, default="") == "done":
+                return
+            changed = await repair_first_response_deadlines(session)
+            await set_setting(REPAIR_FR_MARKER, "done", session)
+            await session.commit()
+            logger.info("Repair: first-response deadline fixed on %d ticket(s)", len(changed))
+        except Exception as exc:
+            logger.error("Repair of first-response deadlines failed: %s", exc)
+            await session.rollback()
 
 
 # ── Scheduled breach-detection job ────────────────────────────────────────────

@@ -31,7 +31,7 @@ from app.routers import (
 )
 from app.routers import setup, settings as settings_router, slack_users, slack_workspaces
 from app.services.settings_service import encrypt_plaintext_secrets
-from app.services.sla import start_scheduler, stop_scheduler
+from app.services.sla import run_startup_repairs, start_scheduler, stop_scheduler
 
 # No logging was configured anywhere — every logger.info()/logger.warning() call
 # across the app (including "Slack bot connected for workspace X") was silently
@@ -56,6 +56,8 @@ async def lifespan(app: FastAPI):
         await settings_manager.warm(session)
         await settings_manager.ensure_jwt_secret(session)
 
+    # One-time data repairs for deployed instances (no-op once done)
+    await run_startup_repairs()
     start_scheduler()
 
     # Start Slack only if already configured (will be a no-op on first boot)
