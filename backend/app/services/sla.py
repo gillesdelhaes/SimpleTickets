@@ -302,6 +302,12 @@ async def transition_status(
 async def deadline_from_history(
     ticket: Ticket, budget_minutes: float, session: AsyncSession, *, frozen_at: datetime | None = None,
 ) -> datetime:
+    return (await _replay(ticket, budget_minutes, session, frozen_at=frozen_at))[0]
+
+
+async def _replay(
+    ticket: Ticket, budget_minutes: float, session: AsyncSession, *, frozen_at: datetime | None = None,
+) -> tuple[datetime, str]:
     """
     Where a deadline of `budget_minutes` of SLA-clock time from creation falls,
     replaying the ticket's status history: the clock runs only in statuses
@@ -315,7 +321,14 @@ async def deadline_from_history(
 
     Used where the "consumed so far" shortcut can't apply — a first-response
     deadline after the first response, when only its position relative to
-    that response matters — and by the repair job.
+    that response matters — and by the repair and re-apply jobs. Unlike
+    that shortcut it doesn't rely on sla_paused_at, which older resolved
+    tickets may lack.
+
+    Returns (deadline, state): "spent" — the budget ran out while the clock
+    ran, before the last status change (the deadline is in the past);
+    "running" — the clock runs now and the deadline is where it runs out;
+    "stopped" — the clock is stopped with budget left (not breached).
     """
     cfgs = await _status_configs(session)
     rows = (await session.execute(
@@ -340,14 +353,14 @@ async def deadline_from_history(
         if _stops_clock(status, cfgs):
             stopped_since = stopped_since or start
             if end is None:
-                return await compute_sla_deadline(stopped_since, remaining / 60, session)
+                return await compute_sla_deadline(stopped_since, remaining / 60, session), "stopped"
             continue
         stopped_since = None
         if end is None:
-            return await compute_sla_deadline(start, remaining / 60, session)
+            return await compute_sla_deadline(start, remaining / 60, session), "running"
         available = await _elapsed_sla_seconds(start, end, session)
         if available >= remaining:
-            return await compute_sla_deadline(start, remaining / 60, session)
+            return await compute_sla_deadline(start, remaining / 60, session), "spent"
         remaining -= available
     raise AssertionError("unreachable: the last span always returns")
 
@@ -395,6 +408,55 @@ async def recompute_sla_for_policy(ticket: Ticket, policy, session: AsyncSession
         ticket.first_response_deadline = await deadline_from_history(
             ticket, policy.first_response_minutes, session, frozen_at=ticket.first_responded_at,
         )
+
+
+def _same_deadline(a: datetime | None, b: datetime | None) -> bool:
+    """Equal up to rounding: the SLA clock counts whole seconds per status
+    span, so a replay can land a few seconds off a stored deadline."""
+    if a is None or b is None:
+        return a is b
+    return abs((a - b).total_seconds()) < 60
+
+
+async def reapply_policy(policy, session: AsyncSession, *, actor_id: int | None = None) -> int:
+    """
+    After a policy's times are edited, re-target every ticket on it — open,
+    resolved and closed — as if the new times had applied from creation.
+    Deadlines and the breach flag are rebuilt from each ticket's status
+    history (see _replay), so past outcomes and Reports follow the new
+    targets. A breach flag that flips gets a history row. Warnings can fire
+    again only for a deadline that moved. Returns how many tickets changed.
+    Mutates; caller commits.
+    """
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    tickets = (await session.execute(
+        select(Ticket).where(Ticket.sla_policy_id == policy.id).order_by(Ticket.id)
+    )).scalars().all()
+    changed = 0
+    for t in tickets:
+        deadline, state = await _replay(t, policy.resolution_minutes, session)
+        breached = state == "spent" or (state == "running" and deadline < now)
+        fr_deadline = await deadline_from_history(
+            t, policy.first_response_minutes, session, frozen_at=t.first_responded_at,
+        )
+        moved = not _same_deadline(deadline, t.sla_deadline)
+        fr_moved = not _same_deadline(fr_deadline, t.first_response_deadline)
+        if not (moved or fr_moved or breached != t.sla_breached):
+            continue
+        changed += 1
+        if breached != t.sla_breached:
+            session.add(TicketHistory(
+                ticket_id=t.id, actor_id=actor_id, field_changed="sla_breached",
+                old_value=str(t.sla_breached).lower(), new_value=str(breached).lower(), created_at=now,
+            ))
+            t.sla_breached = breached
+        if moved:
+            t.sla_deadline = deadline
+            t.sla_breach_warned_at = None
+        if fr_moved:
+            t.first_response_deadline = fr_deadline
+            t.first_response_warned_at = None
+    return changed
 
 
 # ── Repair: first-response deadlines left on the old policy ──────────────────
@@ -449,7 +511,7 @@ async def repair_first_response_deadlines(session: AsyncSession, *, dry_run: boo
     for t, policy in rows:
         new = await deadline_from_history(t, policy.first_response_minutes, session, frozen_at=t.first_responded_at)
         old = t.first_response_deadline
-        if old is not None and abs((new - old).total_seconds()) < 1:
+        if _same_deadline(new, old):
             continue
         changed.append({"ticket": t.display_id, "old": old, "new": new})
         if not dry_run:

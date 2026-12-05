@@ -8,6 +8,7 @@ from app.models import SLAPolicy, User
 from app.models.enums import Priority
 from app.schemas.sla_policy import SLAPolicyCreate, SLAPolicyRead, SLAPolicyUpdate
 from app.services.audit import write_audit
+from app.services.sla import reapply_policy
 from app.utils import client_ip
 
 router = APIRouter(prefix="/sla-policies", tags=["sla-policies"])
@@ -86,8 +87,9 @@ async def update_sla_policy(
     request: Request,
     admin: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
-) -> SLAPolicy:
-    """Update an SLA policy's name or time targets. Admin only."""
+) -> SLAPolicyRead:
+    """Update an SLA policy's name or time targets. Admin only. With
+    apply_to_existing, tickets already on the policy follow the new times."""
     result = await session.execute(select(SLAPolicy).where(SLAPolicy.id == policy_id))
     policy = result.scalar_one_or_none()
     if not policy:
@@ -100,20 +102,29 @@ async def update_sla_policy(
             changes[field] = {"from": getattr(policy, field), "to": new}
             setattr(policy, field, new)
 
+    retargeted = None
+    if body.apply_to_existing and ({"first_response_minutes", "resolution_minutes"} & changes.keys()):
+        retargeted = await reapply_policy(policy, session, actor_id=admin.id)
+
     if changes:
+        payload = {"name": policy.name, "priority": policy.priority.value, "changes": changes}
+        if retargeted is not None:
+            payload["retargeted_tickets"] = retargeted
         await write_audit(
             session,
             actor_id=admin.id,
             action="sla_policy.updated",
             entity_type="sla_policy",
             entity_id=policy.id,
-            payload={"name": policy.name, "priority": policy.priority.value, "changes": changes},
+            payload=payload,
             ip_address=client_ip(request),
         )
 
     await session.commit()
     await session.refresh(policy)
-    return policy
+    out = SLAPolicyRead.model_validate(policy)
+    out.retargeted_tickets = retargeted
+    return out
 
 
 @router.delete("/{policy_id}", status_code=status.HTTP_204_NO_CONTENT)

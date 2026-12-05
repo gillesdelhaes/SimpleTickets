@@ -29,6 +29,9 @@ class SLAPolicyUpdate(BaseModel):
     name: str | None = None
     first_response_minutes: int | None = None
     resolution_minutes: int | None = None
+    # Re-target every ticket on this policy (open and resolved) to the new
+    # times, rewriting past SLA outcomes. Only acts when a time changed.
+    apply_to_existing: bool = False
 
     @field_validator("first_response_minutes", "resolution_minutes")
     @classmethod
@@ -53,5 +56,7 @@ class SLAPolicyRead(BaseModel):
     priority: Priority
     first_response_minutes: int
     resolution_minutes: int
+    # Set by an update with apply_to_existing: tickets whose SLA changed
+    retargeted_tickets: int | None = None
 
     model_config = {"from_attributes": True}

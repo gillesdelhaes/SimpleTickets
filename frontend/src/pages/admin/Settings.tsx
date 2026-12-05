@@ -27,7 +27,7 @@ type Priority = 'low' | 'medium' | 'high' | 'critical'
 
 interface SettingRead { key: string; value: string | null; is_secret: boolean; group_name: string }
 interface CategoryRead { id: number; name: string; is_archived: boolean; created_at: string }
-interface SLAPolicyRead { id: number; name: string; priority: Priority; first_response_minutes: number; resolution_minutes: number }
+interface SLAPolicyRead { id: number; name: string; priority: Priority; first_response_minutes: number; resolution_minutes: number; retargeted_tickets?: number | null }
 interface StatusRow { id: number; name: string; label: string; color: string; pauses_sla: boolean; is_default: boolean; is_resolved_state: boolean; sends_csat: boolean; sort_order: number; is_archived: boolean }
 interface StatusForm { name: string; label: string; color: string; pauses_sla: boolean; is_default: boolean; is_resolved_state: boolean; sends_csat: boolean; sort_order: number }
 
@@ -1454,10 +1454,24 @@ function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => v
   const [name, setName] = useState(policy.name)
   const [resp, setResp] = useState(String(policy.first_response_minutes))
   const [res, setRes] = useState(String(policy.resolution_minutes))
+  const [applyExisting, setApplyExisting] = useState(true)
+  const [notice, setNotice] = useState<string | null>(null)
+  const timesChanged = Number(resp) !== policy.first_response_minutes || Number(res) !== policy.resolution_minutes
 
   const patch = useMutation({
-    mutationFn: () => api.patch(`/sla-policies/${policy.id}`, { name: name.trim() || undefined, first_response_minutes: resp ? Number(resp) : undefined, resolution_minutes: res ? Number(res) : undefined }).then(r => r.data),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['sla-policies'] }); setEditing(false) },
+    mutationFn: () => api.patch<SLAPolicyRead>(`/sla-policies/${policy.id}`, {
+      name: name.trim() || undefined,
+      first_response_minutes: resp ? Number(resp) : undefined,
+      resolution_minutes: res ? Number(res) : undefined,
+      apply_to_existing: timesChanged && applyExisting,
+    }).then(r => r.data),
+    onSuccess: (data) => {
+      qc.invalidateQueries({ queryKey: ['sla-policies'] })
+      setEditing(false)
+      const n = data.retargeted_tickets
+      setNotice(n == null ? null : n === 0 ? 'No existing tickets needed updating' : `Updated ${n} existing ticket${n === 1 ? '' : 's'}`)
+    },
+    onError: (err: any) => alert(apiErrorMessage(err, 'Could not save')),
   })
   const del = useMutation({
     mutationFn: () => api.delete(`/sla-policies/${policy.id}`),
@@ -1480,6 +1494,7 @@ function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => v
   )
 
   if (editing) return (
+    <>
     <tr style={{ background: 'var(--row-active)' }}>
       <td>{badge}</td>
       <td><input className="input" value={name} onChange={e => setName(e.target.value)} style={{ minWidth: 140, padding: '6px 11px' }} /></td>
@@ -1492,12 +1507,30 @@ function SLARow({ policy, onDelete }: { policy: SLAPolicyRead; onDelete: () => v
         </div>
       </td>
     </tr>
+    {timesChanged && (
+      <tr style={{ background: 'var(--row-active)' }}>
+        <td />
+        <td colSpan={4}>
+          <label className="flex items-start gap-2 text-[12.5px] text-ink-2 cursor-pointer">
+            <input type="checkbox" checked={applyExisting} onChange={e => setApplyExisting(e.target.checked)} style={{ marginTop: 2 }} />
+            <span>
+              Apply the new times to existing tickets too, open and resolved.
+              <span className="text-ink-3"> Past SLA results and Reports change to match. Otherwise only new tickets use them.</span>
+            </span>
+          </label>
+        </td>
+      </tr>
+    )}
+    </>
   )
 
   return (
     <tr>
       <td>{badge}</td>
-      <td className="name">{policy.name}</td>
+      <td className="name">
+        {policy.name}
+        {notice && <div className="text-[11.5px] text-ink-3 mt-0.5">{notice}</div>}
+      </td>
       <td><span className="sn">{formatMinutes(policy.first_response_minutes)}</span></td>
       <td><span className="sn">{formatMinutes(policy.resolution_minutes)}</span></td>
       <td>
